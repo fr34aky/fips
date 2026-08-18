@@ -67,6 +67,12 @@ const NODE: &[(&str, Held)] = &[
     ("child_exit_rx", Exempt(CHANNEL)),
     ("transport_presence_tx", Exempt(CHANNEL)),
     ("transport_presence_rx", Exempt(CHANNEL)),
+    (
+        "lan_seen",
+        Exempt(
+            "mDNS sightings by npub for show_lan_peers, written from adverts whatever a peer's state; bounded, and no change to a held peer writes it",
+        ),
+    ),
     ("handshakes", Table),
     ("peers", Table),
     ("sessions", Facets(&[Facet::Session])),
