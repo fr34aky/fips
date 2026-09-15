@@ -27,5 +27,5 @@ pub use types::{
     CachedOverlayAdvert, FailureReply, NostrFailureDecision, NostrPeerFailureView,
     NostrRefetchOutcome, OverlayAdvert, OverlayEndpointAdvert, OverlayTransportKind,
     PROTOCOL_VERSION, PUNCH_ACK_MAGIC, PUNCH_MAGIC, PunchHint, PunchPacket, PunchPacketKind,
-    SIGNAL_KIND, TraversalAddress, TraversalAnswer, TraversalOffer,
+    RelayStatusView, SIGNAL_KIND, TraversalAddress, TraversalAnswer, TraversalOffer,
 };

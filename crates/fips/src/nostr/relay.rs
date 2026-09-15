@@ -195,6 +195,24 @@ impl RelayClient {
         self.client.shutdown().await;
     }
 
+    /// Every relay of the pool, with its connection status as the client
+    /// renders it; an embedder's status poll.
+    pub(super) async fn relay_status(&self) -> Vec<super::types::RelayStatusView> {
+        self.client
+            .relays()
+            .await
+            .into_iter()
+            .map(|(url, relay)| {
+                let status = relay.status();
+                super::types::RelayStatusView {
+                    url: url.to_string(),
+                    status: status.to_string(),
+                    connected: matches!(status, nostr_sdk::relay::RelayStatus::Connected),
+                }
+            })
+            .collect()
+    }
+
     /// The pool's relays, whose status a test reads; a shut-down client
     /// holds none, so a test takes them before.
     #[cfg(test)]

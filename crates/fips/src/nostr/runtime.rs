@@ -58,7 +58,7 @@ use super::types::ADVERT_IDENTIFIER;
 use super::types::OverlayAdvert;
 use super::types::{
     BootstrapError, BootstrapEvent, FailureReply, NostrFailureDecision, NostrPeerFailureView,
-    NostrRefetchOutcome, OverlayEndpointAdvert,
+    NostrRefetchOutcome, OverlayEndpointAdvert, RelayStatusView,
 };
 use crate::config::{NostrRendezvousConfig, PeerConfig};
 
@@ -345,6 +345,16 @@ impl NostrRendezvous {
     /// emitters can include the duration without re-reading config.
     pub fn protocol_mismatch_cooldown_secs(&self) -> u64 {
         self.protocol_mismatch_cooldown_secs
+    }
+
+    /// Live snapshot of the relay pool: every relay the client was built
+    /// with (the advert ∪ DM set) and its current connection status, sorted
+    /// by URL. Read-only and cheap (one pool read lock, no I/O); meant for
+    /// an embedder's status poll.
+    pub async fn relay_status(&self) -> Vec<RelayStatusView> {
+        let mut rows = self.client.relay_status().await;
+        rows.sort_by(|a, b| a.url.cmp(&b.url));
+        rows
     }
 
     /// Snapshot of per-npub failure state for `show_peers` rendering, as of
