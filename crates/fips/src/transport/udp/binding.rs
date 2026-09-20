@@ -118,11 +118,12 @@ impl Opener {
     pub(super) fn bind(&self, bind_addr: SocketAddr) -> Result<Buffers, TransportError> {
         let interface = self.config.interface.as_deref();
         let if_index = interface.and_then(super::io::interface_index);
-        let raw = UdpRawSocket::open_on_interface(
+        let raw = UdpRawSocket::open_shared_on_interface(
             bind_addr,
             self.config.recv_buf_size(),
             self.config.send_buf_size(),
             interface,
+            self.config.share_port(),
         )?;
         self.hold(raw, if_index)
     }
