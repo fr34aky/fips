@@ -405,6 +405,7 @@ fn open_policy(peers: Vec<PeerConfig>) -> Policy {
         handshake_timeout_ms: 5_000,
         open_discovery_enabled: true,
         open_discovery_max_pending: 32,
+        open_discovery_max_peers: 0,
         open_discovery_expires_ms: 600_000,
     }
 }
