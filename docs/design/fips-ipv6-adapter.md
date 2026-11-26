@@ -459,6 +459,17 @@ embedder is therefore responsible for routing only `fd00::/8` to its TUN, for
 expecting ICMPv6 errors on `app_inbound_rx`, and for clamping TCP MSS on
 SYN-flagged segments in both directions.
 
+To take the system TUN's outbound steps as well, the embedder calls
+`Node::tun_packet_processor()` after `start()` and runs
+`TunPacketProcessor::process()` on each packet read from its fd. It runs the
+Reader Thread's own steps before the shared one (`before_mesh`: the `fd00::/8`
+filter, the hairpin and the per-flow MSS clamp, by the node's live ceiling and
+per-destination path limits), and the returned `TunPacketAction` says what the
+Reader Thread would have done: `Forward` (push into `app_outbound_tx`, the SYN's
+MSS already clamped in place; the node then takes the shared step on it),
+`Hairpin` / `Respond` (write back to the fd), or `Drop`. The inbound direction
+stays the embedder's to clamp.
+
 ### App-Owned DNS Path (embedded hosts)
 
 An embedded host that owns the TUN fd generally has no system DNS socket to aim

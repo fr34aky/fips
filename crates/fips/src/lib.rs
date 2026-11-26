@@ -78,6 +78,7 @@ pub use node::handoff::{BootstrapHandoffResult, EstablishedTraversal};
 pub use nostr::is_punch_packet;
 
 // Re-export transport types
+pub use ipv6tun::tun::{TunPacketAction, TunPacketProcessor};
 pub use transport::udp::UdpTransport;
 pub use transport::{
     DiscoveredPeer, Link, LinkState, PacketRx, PacketTx, ReceivedPacket, Transport, TransportError,

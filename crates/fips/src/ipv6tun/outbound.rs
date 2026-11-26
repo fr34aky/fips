@@ -12,8 +12,10 @@
 //! The decisions are synchronous functions that return what to send rather
 //! than sending it, and read no clock: [`from_tun`] for a packet the system
 //! TUN reader read (the `fd00::/8` filter, the hairpin and the MSS clamp,
-//! then the shared step), [`outbound`] for the shared step, which is all a
-//! packet an embedder that owns the TUN sends gets, and [`answer`] for a
+//! which are [`before_mesh`], then the shared step), [`outbound`] for the
+//! shared step, which is all a packet an embedder that owns the TUN sends
+//! gets unless it runs [`before_mesh`] first through
+//! [`TunPacketProcessor`](super::tun::TunPacketProcessor), and [`answer`] for a
 //! refusal. The TUN reader and the adapter's handles carry the result out,
 //! and only they consult the ICMPv6 limiters: the Packet Too Big limiter
 //! when told to, and the Destination Unreachable bucket for every
@@ -81,6 +83,28 @@ pub(crate) enum FromTun {
     },
 }
 
+/// What the steps the system TUN reader takes before the shared one decide
+/// for a packet: the `fd00::/8` filter, the hairpin and the MSS clamp. An
+/// embedder that owns the TUN takes them too, through
+/// [`TunPacketProcessor`](super::tun::TunPacketProcessor).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BeforeMesh {
+    /// The packet is not IPv6, or the Destination Unreachable a destination
+    /// outside the mesh is owed cannot be built.
+    Nothing,
+    /// The packet is addressed to us, its checksum now complete.
+    Hairpin,
+    /// The destination is outside `fd00::/8`: this Destination Unreachable
+    /// is owed.
+    OffMesh(Vec<u8>),
+    /// A mesh destination, the packet's SYN clamped in place to the MSS
+    /// ceiling given, if it was clamped.
+    Mesh {
+        /// The MSS ceiling the clamp applied, if it clamped.
+        clamped: Option<u16>,
+    },
+}
+
 /// An answer the host is owed for a datagram the node refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Owed {
@@ -144,13 +168,37 @@ pub(crate) fn from_tun(
     state: &MeshState,
     our_addr: Ipv6Addr,
 ) -> FromTun {
+    match before_mesh(packet, ceiling, paths, our_addr) {
+        BeforeMesh::Nothing => FromTun::Nothing,
+        BeforeMesh::Hairpin => FromTun::Hairpin,
+        BeforeMesh::OffMesh(response) => FromTun::OffMesh(response),
+        BeforeMesh::Mesh { clamped } => FromTun::Host {
+            clamped,
+            host: outbound(packet, state, our_addr),
+        },
+    }
+}
+
+/// The steps [`from_tun`] takes before the shared one, which an embedder
+/// that owns the TUN takes as well: a packet that is not IPv6 is dropped, a
+/// destination outside `fd00::/8` is owed Destination Unreachable from
+/// `our_addr`, a packet to `our_addr` itself is hairpinned after its
+/// checksum is completed, and any other packet has a SYN's MSS clamped to
+/// the smaller of `ceiling` and the stored path to its destination, in
+/// place.
+pub(crate) fn before_mesh(
+    packet: &mut [u8],
+    ceiling: u16,
+    paths: &PathMtuReplica,
+    our_addr: Ipv6Addr,
+) -> BeforeMesh {
     // Must be a valid IPv6 packet
     if packet.len() < 40 || packet[0] >> 4 != 6 {
-        return FromTun::Nothing;
+        return BeforeMesh::Nothing;
     }
     // Non-FIPS destination (outside fd00::/8): ICMPv6 Destination Unreachable
     if packet[24] != IPV6_ADDRESS_PREFIX {
-        return unreachable(packet, our_addr).map_or(FromTun::Nothing, FromTun::OffMesh);
+        return unreachable(packet, our_addr).map_or(BeforeMesh::Nothing, BeforeMesh::OffMesh);
     }
     // Loopback: a packet to our own mesh address must be delivered
     // locally, not pushed into the mesh (we have no session/route to
@@ -169,15 +217,12 @@ pub(crate) fn from_tun(
         // Finish the checksum macOS leaves offloaded on self-traffic, else the
         // local stack drops every non-SYN segment. See recalculate_l4_checksum.
         recalculate_l4_checksum(packet);
-        return FromTun::Hairpin;
+        return BeforeMesh::Hairpin;
     }
     // Per-destination clamp: if discovery has learned a smaller path MTU
     // for this destination, tighten the ceiling for this flow.
     let clamped = clamp(packet, ceiling, paths, Remote::Destination);
-    FromTun::Host {
-        clamped,
-        host: outbound(packet, state, our_addr),
-    }
+    BeforeMesh::Mesh { clamped }
 }
 
 /// Decide what to do with one IPv6 packet from the host: the shared step

@@ -531,6 +531,14 @@ impl Handles {
         (self.mesh.ceiling(), self.mesh.ipv6_mtu(), self.mesh.paths())
     }
 
+    /// The ceiling and the per-peer limits, shared and kept current by the
+    /// task applying the node's messages, for an embedder that owns the TUN
+    /// and clamps through a `TunPacketProcessor`. An attach clears and
+    /// refills the same maps, so a handle taken once stays current.
+    pub(crate) fn clamp_handles(&self) -> (MssCeiling, PathMtuReplica) {
+        (self.mesh.ceiling(), self.mesh.paths())
+    }
+
     /// The state the node's messages have left so far, without applying
     /// anything still queued, for tests.
     #[cfg(test)]

@@ -38,7 +38,7 @@ use super::core::PathMtuReplica;
 use super::icmp::too_big;
 use super::icmp_rate_limit::IcmpRateLimiter;
 use super::mss::{Remote, clamp};
-use super::outbound::{FromTun, Host, from_tun};
+use super::outbound::{BeforeMesh, FromTun, Host, before_mesh, from_tun};
 use crate::time::HostClock;
 use fips_core::node::rate_limit::TokenBucket;
 use fips_core::time::Clock;
@@ -706,6 +706,69 @@ fn tun_reader_setup(device_name: &str, mtu: u16, max_mss: &MssCeiling) -> (Strin
     );
 
     (name, buf)
+}
+
+/// Decision for a single outbound (app → mesh) packet, produced by
+/// [`TunPacketProcessor::process`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum TunPacketAction {
+    /// Mesh-destined: push the packet (modified in place — TCP MSS clamped
+    /// on SYNs) into the app-outbound sender.
+    Forward,
+    /// Self-addressed: write the packet (modified in place — L4 checksum
+    /// recalculated) back to the TUN for local delivery.
+    Hairpin,
+    /// Off-mesh destination: drop the packet and write `response` (an
+    /// ICMPv6 Destination Unreachable) back to the TUN.
+    Respond(Vec<u8>),
+    /// Drop silently (not IPv6, or off-mesh with no ICMP error warranted).
+    Drop,
+}
+
+/// Embedder-facing handle on the part of the system TUN reader's work that
+/// an app-owned TUN ([`crate::Node::enable_app_owned_tun`], e.g. an Android
+/// `VpnService`) otherwise goes without: the `fd00::/8` filter, the
+/// self-hairpin and the per-flow TCP MSS clamp. Run [`Self::process`] on each
+/// IPv6 packet read from the app's TUN fd and act on the returned
+/// [`TunPacketAction`] — `Forward` into the app-outbound sender,
+/// `Hairpin`/`Respond` back to the fd, `Drop` nothing. The node then takes
+/// the shared step on what was forwarded, as it does for the reader.
+///
+/// It runs the same function the reader does
+/// ([`before_mesh`](super::outbound::before_mesh)), so the two paths cannot
+/// drift apart. A `Respond` is not drawn from the node's Destination
+/// Unreachable bucket: it goes to the embedder's own fd. Cheap to clone;
+/// reads the node's live ceiling and per-destination path limits. Obtain
+/// from [`crate::Node::tun_packet_processor`] after `start()`.
+#[derive(Clone)]
+pub struct TunPacketProcessor {
+    max_mss: MssCeiling,
+    our_addr: Ipv6Addr,
+    paths: PathMtuReplica,
+}
+
+impl TunPacketProcessor {
+    pub(crate) fn new(max_mss: MssCeiling, our_addr: Ipv6Addr, paths: PathMtuReplica) -> Self {
+        Self {
+            max_mss,
+            our_addr,
+            paths,
+        }
+    }
+
+    /// Decide what to do with one outbound IPv6 packet (may modify it in
+    /// place: MSS clamp or checksum fix — see [`TunPacketAction`]).
+    pub fn process(&self, packet: &mut [u8]) -> TunPacketAction {
+        // Read per packet: the ceiling follows the bound transports, as the
+        // system-TUN reader's does. See `MssCeiling`.
+        let max_mss = self.max_mss.load(std::sync::atomic::Ordering::Relaxed);
+        match before_mesh(packet, max_mss, &self.paths, self.our_addr) {
+            BeforeMesh::Nothing => TunPacketAction::Drop,
+            BeforeMesh::Hairpin => TunPacketAction::Hairpin,
+            BeforeMesh::OffMesh(response) => TunPacketAction::Respond(response),
+            BeforeMesh::Mesh { .. } => TunPacketAction::Forward,
+        }
+    }
 }
 
 /// Process a single TUN packet. Returns `false` if the reader should exit.
@@ -1901,6 +1964,96 @@ mod tests {
             let parsed = parse_utun_af_prefix(&buf).expect("4 bytes is enough");
             assert_eq!(parsed, 0xdeadbeef);
             assert_ne!(parsed, UTUN_AF_INET6);
+        }
+    }
+
+    // ========================================================================
+    // TunPacketProcessor — the filter, hairpin and clamp app-owned TUN
+    // embedders (Android VpnService) run for system-TUN parity
+    // ========================================================================
+
+    fn ipv6_packet(next_header: u8, src: [u8; 16], dst: [u8; 16], l4: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0x60, 0, 0, 0];
+        pkt.extend_from_slice(&(l4.len() as u16).to_be_bytes());
+        pkt.push(next_header);
+        pkt.push(64);
+        pkt.extend_from_slice(&src);
+        pkt.extend_from_slice(&dst);
+        pkt.extend_from_slice(l4);
+        pkt
+    }
+
+    /// 20-byte TCP header + 4-byte MSS option carrying `mss`.
+    fn tcp_syn_with_mss(mss: u16) -> Vec<u8> {
+        let mut tcp = vec![0u8; 24];
+        tcp[12] = 6 << 4; // data offset: 6 words = 20 header + 4 option bytes
+        tcp[13] = 0x02; // SYN
+        tcp[20] = 2; // option kind: MSS
+        tcp[21] = 4; // option length
+        tcp[22..24].copy_from_slice(&mss.to_be_bytes());
+        tcp
+    }
+
+    fn make_processor(max_mss: u16, our_addr: Ipv6Address) -> TunPacketProcessor {
+        TunPacketProcessor::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(max_mss)),
+            our_addr.to_ipv6(),
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        )
+    }
+
+    #[test]
+    fn processor_drops_non_ipv6() {
+        let processor = make_processor(1000, fips_addr_with_node_byte(1));
+        let mut too_short = vec![0x60; 39];
+        assert_eq!(processor.process(&mut too_short), TunPacketAction::Drop);
+        let mut ipv4 = vec![0x45; 40];
+        assert_eq!(processor.process(&mut ipv4), TunPacketAction::Drop);
+    }
+
+    /// Mesh-destined packets forward, with the TCP MSS clamped in place the
+    /// same way the system-TUN reader clamps it.
+    #[test]
+    fn processor_forwards_mesh_destined_and_clamps_mss() {
+        let our = fips_addr_with_node_byte(1);
+        let dst = fips_addr_with_node_byte(2);
+        let processor = make_processor(900, our);
+
+        let mut pkt = ipv6_packet(6, *our.as_bytes(), *dst.as_bytes(), &tcp_syn_with_mss(1460));
+        assert_eq!(processor.process(&mut pkt), TunPacketAction::Forward);
+        assert_eq!(
+            u16::from_be_bytes([pkt[62], pkt[63]]),
+            900,
+            "MSS option clamped in place to the processor's ceiling"
+        );
+    }
+
+    /// Self-addressed packets must hairpin back to the TUN, not forward.
+    #[test]
+    fn processor_hairpins_self_addressed() {
+        let our = fips_addr_with_node_byte(1);
+        let processor = make_processor(1000, our);
+        let mut pkt = ipv6_packet(17, *our.as_bytes(), *our.as_bytes(), &[0u8; 12]);
+        assert_eq!(processor.process(&mut pkt), TunPacketAction::Hairpin);
+    }
+
+    /// Off-mesh destinations produce an ICMPv6 Destination Unreachable to
+    /// write back — the app-owned path must not forward them.
+    #[test]
+    fn processor_responds_unreachable_for_off_mesh() {
+        let our = fips_addr_with_node_byte(1);
+        let processor = make_processor(1000, our);
+        let mut off_mesh = [0u8; 16];
+        off_mesh[0] = 0x20;
+        off_mesh[1] = 0x01; // 2001::/16 — not fd::/8
+        let mut pkt = ipv6_packet(17, *our.as_bytes(), off_mesh, &[0u8; 12]);
+        match processor.process(&mut pkt) {
+            TunPacketAction::Respond(response) => {
+                assert!(response.len() >= 40, "full ICMPv6 packet");
+                assert_eq!(response[0] >> 4, 6, "response is IPv6");
+                assert_eq!(response[6], 58, "response is ICMPv6");
+            }
+            other => panic!("expected Respond, got {other:?}"),
         }
     }
 }
