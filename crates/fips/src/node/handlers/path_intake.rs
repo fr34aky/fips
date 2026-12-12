@@ -28,6 +28,7 @@ use fips_core::proto::path::{Input, Source};
 use crate::config::{PeerAddress, PeerConfig};
 use crate::node::Node;
 use crate::transport::TransportHandle;
+use crate::transport::udp::DialPrefix;
 use fips_core::identity::{NodeAddr, PeerIdentity};
 use fips_core::transport::{TransportAddr, TransportId};
 
@@ -334,7 +335,7 @@ fn unlisted(listing: &PeerListing, feed: Feed, gone: Listed) -> Option<Input> {
 }
 
 /// A UDP transport an mDNS advert may be attributed to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::node) struct UdpLane {
     /// The transport.
     pub(in crate::node) id: TransportId,
@@ -342,25 +343,48 @@ pub(in crate::node) struct UdpLane {
     pub(in crate::node) ifindex: Option<u32>,
     /// Its local address.
     pub(in crate::node) local: SocketAddr,
+    /// Its dial prefixes if it is dial-scoped (UDP `dial_prefixes`), or
+    /// `None`.
+    pub(in crate::node) scope: Option<Vec<DialPrefix>>,
 }
 
 /// The UDP transport an mDNS advert of `addr` that arrived on `interfaces`
-/// is a candidate on: among `lanes` of `addr`'s address family, the lowest
-/// id bound to one of those interfaces, or else the lowest id, the one a
-/// dial of the address takes. With two instances bound to two interfaces,
-/// the advert's own interface is the one its address is reachable on.
+/// is a candidate on, by the rule a dial of the address follows: a
+/// dial-scoped lane whose prefixes hold the address takes it, the longest
+/// prefix first, then the lowest id. Otherwise, among the lanes of `addr`'s
+/// address family that are not scoped, the lowest id bound to one of those
+/// interfaces, or else the lowest id. With two instances bound to two
+/// interfaces, the advert's own interface is the one its address is
+/// reachable on; a scoped lane is never given an address outside its
+/// prefixes, as on Android its socket is on a local-only network.
 pub(in crate::node) fn mdns_lane(
     lanes: &[UdpLane],
     addr: SocketAddr,
     interfaces: &[u32],
 ) -> Option<TransportId> {
     let family = lanes.iter().filter(|l| l.local.is_ipv4() == addr.is_ipv4());
-    family
+    let scoped = family
         .clone()
+        .filter_map(|l| {
+            let longest = l
+                .scope
+                .as_ref()?
+                .iter()
+                .filter(|p| p.contains(addr.ip()))
+                .map(|p| p.prefix_len())
+                .max()?;
+            Some((longest, l.id))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.as_u32().cmp(&a.1.as_u32())));
+    if let Some((_, id)) = scoped {
+        return Some(id);
+    }
+    let open = family.filter(|l| l.scope.is_none());
+    open.clone()
         .filter(|l| l.ifindex.is_some_and(|i| interfaces.contains(&i)))
         .map(|l| l.id)
         .min_by_key(|id| id.as_u32())
-        .or_else(|| family.map(|l| l.id).min_by_key(|id| id.as_u32()))
+        .or_else(|| open.map(|l| l.id).min_by_key(|id| id.as_u32()))
 }
 
 /// The OS index of the interface the UDP transport `handle` is bound to,
@@ -402,6 +426,7 @@ impl Node {
                     id: *id,
                     ifindex: bound_index(handle),
                     local: handle.local_addr()?,
+                    scope: handle.dial_scope(),
                 })
             })
             .collect()

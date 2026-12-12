@@ -1234,6 +1234,16 @@ impl TransportHandle {
         }
     }
 
+    /// The dial prefixes of a dial-scoped transport (UDP `dial_prefixes`),
+    /// or `None` for one that is not scoped. A scoped instance none of
+    /// whose entries parsed has an empty list.
+    pub fn dial_scope(&self) -> Option<Vec<udp::DialPrefix>> {
+        match self {
+            TransportHandle::Udp(t) if t.dial_scoped() => Some(t.dial_prefixes().to_vec()),
+            _ => None,
+        }
+    }
+
     /// Longest configured dial prefix containing `ip` (UDP only), as a
     /// prefix length in bits.
     pub fn dial_prefix_match(&self, ip: std::net::IpAddr) -> Option<u8> {

@@ -194,7 +194,52 @@ fn lane(id: u32, ifindex: Option<u32>, local: &str) -> UdpLane {
         id: TransportId::new(id),
         ifindex,
         local: local.parse().unwrap(),
+        scope: None,
     }
+}
+
+/// [`lane`], dial-scoped to `prefixes` (as `dial_prefixes` gives them).
+fn scoped_lane(id: u32, local: &str, prefixes: &[&str]) -> UdpLane {
+    UdpLane {
+        scope: Some(
+            prefixes
+                .iter()
+                .filter_map(|p| crate::transport::udp::DialPrefix::parse(p))
+                .collect(),
+        ),
+        ..lane(id, None, local)
+    }
+}
+
+/// A dial-scoped lane, such as a FIPS Hotspot's, takes an mDNS advert from
+/// inside its prefix whatever the ids, and never one from outside it, as a
+/// dial would; a scoped lane none of whose prefixes parsed takes none.
+/// Mutation: scope ignored, lowest id wins.
+#[test]
+fn an_mdns_advert_follows_the_dial_scope_of_the_lanes() {
+    let inside: std::net::SocketAddr = "192.168.49.7:2121".parse().unwrap();
+    let outside: std::net::SocketAddr = "10.0.0.5:2121".parse().unwrap();
+    for (main, hotspot) in [(1, 2), (2, 1)] {
+        let lanes = [
+            lane(main, None, "0.0.0.0:2121"),
+            scoped_lane(hotspot, "192.168.49.1:2121", &["192.168.49.0/24"]),
+        ];
+        assert_eq!(
+            mdns_lane(&lanes, inside, &[]),
+            Some(TransportId::new(hotspot))
+        );
+        assert_eq!(
+            mdns_lane(&lanes, outside, &[]),
+            Some(TransportId::new(main))
+        );
+    }
+    let unparsed = [scoped_lane(1, "192.168.49.1:2121", &["192.168.49/24"])];
+    assert_eq!(mdns_lane(&unparsed, inside, &[]), None);
+    let longest = [
+        scoped_lane(1, "192.168.49.1:2121", &["192.168.0.0/16"]),
+        scoped_lane(2, "192.168.49.2:2121", &["192.168.49.0/24"]),
+    ];
+    assert_eq!(mdns_lane(&longest, inside, &[]), Some(TransportId::new(2)));
 }
 
 /// An mDNS advert is a candidate on the UDP instance bound to the interface

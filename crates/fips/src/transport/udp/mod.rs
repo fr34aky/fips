@@ -135,9 +135,14 @@ pub struct UdpTransport {
     /// The classifier a subsystem registered for received datagrams; `None`
     /// uses the default filter.
     classifier: Option<Classifier>,
-    /// Parsed `dial_prefixes` (empty = unscoped). Malformed config
-    /// entries are dropped with a warning at construction.
+    /// Parsed `dial_prefixes`. Malformed config entries are dropped with a
+    /// warning at construction.
     dial_prefixes: Vec<DialPrefix>,
+    /// Whether the configuration gave `dial_prefixes` at all. An instance
+    /// whose entries all failed to parse stays scoped, to nothing: it is
+    /// meant for a local-only network, so it must not turn into a general
+    /// one that dials the WAN.
+    dial_scoped: bool,
 }
 
 impl UdpTransport {
@@ -148,7 +153,8 @@ impl UdpTransport {
         config: UdpConfig,
         packet_tx: PacketTx,
     ) -> Self {
-        let dial_prefixes = config
+        let dial_scoped = !config.dial_prefixes().is_empty();
+        let dial_prefixes: Vec<DialPrefix> = config
             .dial_prefixes()
             .iter()
             .filter_map(|s| {
@@ -159,6 +165,9 @@ impl UdpTransport {
                 parsed
             })
             .collect();
+        if dial_scoped && dial_prefixes.is_empty() {
+            warn!("udp: no dial_prefixes entry parsed; the instance dials no address");
+        }
         Self {
             transport_id,
             name,
@@ -173,6 +182,7 @@ impl UdpTransport {
             dns_cache: Arc::new(StdMutex::new(dns::DnsState::default())),
             classifier: None,
             dial_prefixes,
+            dial_scoped,
         }
     }
 
@@ -187,10 +197,15 @@ impl UdpTransport {
         self.classifier
     }
 
-    /// Whether this instance is dial-scoped (has at least one parsed
-    /// `dial_prefixes` entry).
+    /// Whether this instance is dial-scoped: its configuration gives
+    /// `dial_prefixes`, whether or not any entry parsed.
     pub fn dial_scoped(&self) -> bool {
-        !self.dial_prefixes.is_empty()
+        self.dial_scoped
+    }
+
+    /// The parsed `dial_prefixes` entries.
+    pub fn dial_prefixes(&self) -> &[DialPrefix] {
+        &self.dial_prefixes
     }
 
     /// Longest configured dial prefix containing `ip`, as a prefix
@@ -1404,10 +1419,24 @@ mod tests {
         );
         assert_eq!(t.dial_prefix_match("10.0.0.1".parse().unwrap()), None);
 
-        let unscoped = UdpTransport::new(TransportId::new(2), None, UdpConfig::default(), tx);
+        let unscoped =
+            UdpTransport::new(TransportId::new(2), None, UdpConfig::default(), tx.clone());
         assert!(!unscoped.dial_scoped());
         assert_eq!(
             unscoped.dial_prefix_match("192.168.49.7".parse().unwrap()),
+            None
+        );
+
+        // Prefixes given but none parsed: still scoped, to nothing, so the
+        // instance never dials an address rather than dialing every one.
+        let unparsed = UdpConfig {
+            dial_prefixes: Some(vec!["192.168.49/24".to_string(), "bogus".to_string()]),
+            ..Default::default()
+        };
+        let none = UdpTransport::new(TransportId::new(3), None, unparsed, tx);
+        assert!(none.dial_scoped());
+        assert_eq!(
+            none.dial_prefix_match("192.168.49.7".parse().unwrap()),
             None
         );
     }
