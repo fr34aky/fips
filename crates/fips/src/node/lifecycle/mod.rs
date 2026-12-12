@@ -1829,10 +1829,13 @@ impl Node {
         entry.addr = peer.addr.to_string();
         entry.scope = peer.scope.clone();
         entry.last_seen_ms = now_ms;
+        // The sighting just recorded is never the one evicted: stamped by
+        // the wall clock, it can be the smallest after the clock steps back.
         if self.lan_seen.len() > LAN_SEEN_CAP
             && let Some(oldest) = self
                 .lan_seen
                 .iter()
+                .filter(|(npub, _)| **npub != peer.npub)
                 .min_by_key(|(_, entry)| entry.last_seen_ms)
                 .map(|(npub, _)| npub.clone())
         {
